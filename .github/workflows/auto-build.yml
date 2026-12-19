@@ -1,22 +1,17 @@
-name: Auto-build llama.cpp server-cuda
+name: Build llama.cpp server-cuda (manual)
 
 on:
-  schedule:
-    - cron: '0 * * * *' # Polls every hour (adjust if you want it less frequent, e.g., '0 2 * * *' for daily)
   workflow_dispatch:
-  push:
-    branches: [main]
-    paths:
-      - '.github/workflows/auto-build.yml'
 
-# Prevent hourly and manual jobs from publishing :latest out of order.
+# Prevent concurrent manual jobs from publishing :latest out of order.
 concurrency:
   group: llama-cuda-publish
   cancel-in-progress: false
 
 env:
   REGISTRY: ghcr.io
-  UPSTREAM_REPO: ggml-org/llama.cpp # Official upstream repository
+  UPSTREAM_REPO: ggml-org/llama.cpp
+  UPSTREAM_BRANCH: master # Upstream's main development branch
 
 jobs:
   build-and-push:
@@ -32,60 +27,34 @@ jobs:
           OWNER_LC=$(echo "${{ github.repository_owner }}" | tr '[:upper:]' '[:lower:]')
           echo "IMAGE_NAME=$OWNER_LC/llama.cpp-server-cuda" >> $GITHUB_ENV
 
-      - name: Resolve latest numbered upstream build
-        id: get_tag
+      - name: Checkout current upstream master
+        id: upstream_checkout
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.UPSTREAM_REPO }}
+          ref: ${{ env.UPSTREAM_BRANCH }}
+          fetch-depth: 0 # llama.cpp computes its build number from Git history
+          persist-credentials: false # Don't include the Actions token in the Docker build context
+
+      - name: Record exact upstream version
+        id: upstream_version
         shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          # /releases/latest excludes numbered prereleases. Authenticate the
-          # releases-list request and select the greatest published build number.
-          RELEASES=$(gh api --method GET "repos/$UPSTREAM_REPO/releases" -f per_page=100)
-          if ! LATEST_TAG=$(jq -er '
-            [.[] | select(.draft == false and (.tag_name | test("^b[0-9]+$")))]
-            | max_by(.tag_name[1:] | tonumber)
-            | .tag_name
-          ' <<< "$RELEASES"); then
-            echo "::error::No published numbered llama.cpp build found in the upstream release list."
-            exit 1
-          fi
-          echo "Latest upstream build is: $LATEST_TAG"
-          echo "LATEST_TAG=$LATEST_TAG" >> "$GITHUB_ENV"
+          SHORT_SHA=$(git rev-parse --short=12 HEAD)
+          BUILD_NUMBER=$(git rev-list --count HEAD)
+          echo "tag=master-$SHORT_SHA" >> "$GITHUB_OUTPUT"
+          echo "version=b$BUILD_NUMBER" >> "$GITHUB_OUTPUT"
+          echo "Building upstream master at $(git rev-parse HEAD) (b$BUILD_NUMBER)"
 
       - name: Log in to GitHub Container Registry
         uses: docker/login-action@v3
         with:
           registry: ${{ env.REGISTRY }}
           username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }} # Automatically provided by GitHub Actions
-
-      - name: Check if image for this tag already exists
-        id: check_image
-        run: |
-          # The 'if' construct natively handles the non-zero exit code if the tag doesn't exist
-          if docker manifest inspect ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ env.LATEST_TAG }} > /dev/null 2>&1; then
-            echo "Image for tag ${{ env.LATEST_TAG }} already exists in GHCR. Skipping build."
-            echo "build_needed=false" >> $GITHUB_ENV
-          else
-            echo "Image for tag ${{ env.LATEST_TAG }} not found. Proceeding with build."
-            echo "build_needed=true" >> $GITHUB_ENV
-          fi
-
-      - name: Checkout upstream llama.cpp code
-        if: env.build_needed == 'true'
-        id: upstream_checkout
-        uses: actions/checkout@v4
-        with:
-          fetch-depth: 0 # llama.cpp computes its build number from Git history
-          persist-credentials: false # The upstream Dockerfile includes .git in its context
-          repository: ${{ env.UPSTREAM_REPO }}
-          ref: ${{ env.LATEST_TAG }}
-          # This checks out the code straight into the Actions runner.
-          # It does NOT clone the repo into your git tree.
+          password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Free runner disk space
-        if: env.build_needed == 'true'
         uses: ggml-org/free-disk-space@54081f138730dfa15788a46383842cd2f914a1be # v1.3.1, same as upstream
         with:
           tool-cache: false
@@ -97,22 +66,20 @@ jobs:
           swap-storage: true
 
       - name: Set up Docker Buildx
-        if: env.build_needed == 'true'
         uses: docker/setup-buildx-action@v3
 
       - name: Build and push Docker image
-        if: env.build_needed == 'true'
         uses: docker/build-push-action@v5
         with:
           context: .
-          # Using the official upstream Dockerfile and targeting the server build 
+          # Use the official upstream CUDA Dockerfile's server target.
           file: .devops/cuda.Dockerfile
           target: server
           push: true
           tags: |
-            ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ env.LATEST_TAG }}
+            ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ steps.upstream_version.outputs.tag }}
             ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:latest
           build-args: |
-            APP_VERSION=${{ env.LATEST_TAG }}
+            APP_VERSION=${{ steps.upstream_version.outputs.version }}
             APP_REVISION=${{ steps.upstream_checkout.outputs.commit }}
           # Keep the upstream CUDA version and default supported GPU architectures.
