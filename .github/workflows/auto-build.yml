@@ -3,7 +3,16 @@ name: Auto-build llama.cpp server-cuda
 on:
   schedule:
     - cron: '0 * * * *' # Polls every hour (adjust if you want it less frequent, e.g., '0 2 * * *' for daily)
-  workflow_dispatch:    # Allows you to click "Run workflow" manually from the Actions tab
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/auto-build.yml'
+
+# Prevent hourly and manual jobs from publishing :latest out of order.
+concurrency:
+  group: llama-cuda-publish
+  cancel-in-progress: false
 
 env:
   REGISTRY: ghcr.io
@@ -23,17 +32,26 @@ jobs:
           OWNER_LC=$(echo "${{ github.repository_owner }}" | tr '[:upper:]' '[:lower:]')
           echo "IMAGE_NAME=$OWNER_LC/llama.cpp-server-cuda" >> $GITHUB_ENV
 
-      - name: Get latest release tag from upstream
+      - name: Resolve latest numbered upstream build
         id: get_tag
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          # Fetch the latest release tag from the official repo API
-          LATEST_TAG=$(curl -sL https://api.github.com/repos/${{ env.UPSTREAM_REPO }}/releases/latest | jq -r .tag_name)
-          if [ -z "$LATEST_TAG" ] || [ "$LATEST_TAG" == "null" ]; then
-            echo "Error fetching the latest tag. (API rate limit or repo missing?)"
+          set -euo pipefail
+          # /releases/latest excludes numbered prereleases. Authenticate the
+          # releases-list request and select the greatest published build number.
+          RELEASES=$(gh api --method GET "repos/$UPSTREAM_REPO/releases" -f per_page=100)
+          if ! LATEST_TAG=$(jq -er '
+            [.[] | select(.draft == false and (.tag_name | test("^b[0-9]+$")))]
+            | max_by(.tag_name[1:] | tonumber)
+            | .tag_name
+          ' <<< "$RELEASES"); then
+            echo "::error::No published numbered llama.cpp build found in the upstream release list."
             exit 1
           fi
-          echo "Latest upstream tag is: $LATEST_TAG"
-          echo "LATEST_TAG=$LATEST_TAG" >> $GITHUB_ENV
+          echo "Latest upstream build is: $LATEST_TAG"
+          echo "LATEST_TAG=$LATEST_TAG" >> "$GITHUB_ENV"
 
       - name: Log in to GitHub Container Registry
         uses: docker/login-action@v3
@@ -56,12 +74,27 @@ jobs:
 
       - name: Checkout upstream llama.cpp code
         if: env.build_needed == 'true'
+        id: upstream_checkout
         uses: actions/checkout@v4
         with:
+          fetch-depth: 0 # llama.cpp computes its build number from Git history
+          persist-credentials: false # The upstream Dockerfile includes .git in its context
           repository: ${{ env.UPSTREAM_REPO }}
           ref: ${{ env.LATEST_TAG }}
           # This checks out the code straight into the Actions runner.
           # It does NOT clone the repo into your git tree.
+
+      - name: Free runner disk space
+        if: env.build_needed == 'true'
+        uses: ggml-org/free-disk-space@54081f138730dfa15788a46383842cd2f914a1be # v1.3.1, same as upstream
+        with:
+          tool-cache: false
+          android: true
+          dotnet: true
+          haskell: true
+          large-packages: true
+          docker-images: true
+          swap-storage: true
 
       - name: Set up Docker Buildx
         if: env.build_needed == 'true'
@@ -74,11 +107,12 @@ jobs:
           context: .
           # Using the official upstream Dockerfile and targeting the server build 
           file: .devops/cuda.Dockerfile
-          target: server 
+          target: server
           push: true
           tags: |
             ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ env.LATEST_TAG }}
             ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:latest
-          # Optional: You can specify target compute capability to speed up build times
-          # build-args: |
-          #   CUDA_DOCKER_ARCH=all
+          build-args: |
+            APP_VERSION=${{ env.LATEST_TAG }}
+            APP_REVISION=${{ steps.upstream_checkout.outputs.commit }}
+          # Keep the upstream CUDA version and default supported GPU architectures.
